@@ -1,0 +1,113 @@
+diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win32.cpp
+index 0622857..3f64faf 100644
+--- a/src/vulkan/wsi/wsi_common_win32.cpp
++++ b/src/vulkan/wsi/wsi_common_win32.cpp
+@@ -74,12 +74,6 @@ struct wsi_win32_image {
+    struct {
+       ID3D12Resource *swapchain_res;
+    } dxgi;
+-   struct {
+-      HDC dc;
+-      HBITMAP bmp;
+-      int bmp_row_pitch;
+-      void *ppvBits;
+-   } sw;
+ };
+ 
+ struct wsi_win32_surface {
+@@ -108,7 +102,6 @@ struct wsi_win32_swapchain {
+    VkResult                     status;
+    VkExtent2D                 extent;
+    HWND wnd;
+-   HDC chain_dc;
+    struct wsi_win32_image     images[0];
+ };
+ 
+@@ -574,32 +567,6 @@ wsi_win32_image_init(VkDevice device_h,
+    chain->wnd = win32_surface->hwnd;
+    image->chain = chain;
+ 
+-   if (chain->dxgi)
+-      return VK_SUCCESS;
+-
+-   chain->chain_dc = GetDC(chain->wnd);
+-   image->sw.dc = CreateCompatibleDC(chain->chain_dc);
+-   HBITMAP bmp = NULL;
+-
+-   BITMAPINFO info = { 0 };
+-   info.bmiHeader.biSize = sizeof(BITMAPINFO);
+-   info.bmiHeader.biWidth = create_info->imageExtent.width;
+-   info.bmiHeader.biHeight = -create_info->imageExtent.height;
+-   info.bmiHeader.biPlanes = 1;
+-   info.bmiHeader.biBitCount = 32;
+-   info.bmiHeader.biCompression = BI_RGB;
+-
+-   bmp = CreateDIBSection(image->sw.dc, &info, DIB_RGB_COLORS, &image->sw.ppvBits, NULL, 0);
+-   assert(bmp && image->sw.ppvBits);
+-
+-   SelectObject(image->sw.dc, bmp);
+-
+-   BITMAP header;
+-   int status = GetObject(bmp, sizeof(BITMAP), &header);
+-   (void)status;
+-   image->sw.bmp_row_pitch = header.bmWidthBytes;
+-   image->sw.bmp = bmp;
+-
+    return VK_SUCCESS;
+ }
+ 
+@@ -611,10 +578,6 @@ wsi_win32_image_finish(struct wsi_win32_swapchain *chain,
+    if (image->dxgi.swapchain_res)
+       image->dxgi.swapchain_res->Release();
+ 
+-   if (image->sw.dc)
+-      DeleteDC(image->sw.dc);
+-   if(image->sw.bmp)
+-      DeleteObject(image->sw.bmp);
+    wsi_destroy_image(&chain->base, &image->base);
+ }
+ 
+@@ -628,8 +591,6 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
+    for (uint32_t i = 0; i < chain->base.image_count; i++)
+       wsi_win32_image_finish(chain, allocator, &chain->images[i]);
+ 
+-   DeleteDC(chain->chain_dc);
+-
+    if (chain->surface->current_swapchain == chain)
+       chain->surface->current_swapchain = NULL;
+ 
+@@ -838,16 +799,26 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+    if (chain->dxgi)
+       return wsi_win32_queue_present_dxgi(chain, image, damage);
+ 
+-   char *ptr = (char *)image->base.cpu_map;
+-   char *dptr = (char *)image->sw.ppvBits;
++   BITMAPINFO info = { 0 };
++   info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
++   /* Describe the mapped row pitch, but present only the visible extent. */
++   info.bmiHeader.biWidth = image->base.row_pitches[0] / 4;
++   info.bmiHeader.biHeight = -(LONG)chain->extent.height;
++   info.bmiHeader.biPlanes = 1;
++   info.bmiHeader.biBitCount = 32;
++   info.bmiHeader.biCompression = BI_RGB;
+ 
+-   for (unsigned h = 0; h < chain->extent.height; h++) {
+-      memcpy(dptr, ptr, chain->extent.width * 4);
+-      dptr += image->sw.bmp_row_pitch;
+-      ptr += image->base.row_pitches[0];
++   HDC dc = GetDC(chain->wnd);
++   if (!dc) {
++      chain->status = VK_ERROR_SURFACE_LOST_KHR;
++   } else {
++      int lines = StretchDIBits(dc, 0, 0, chain->extent.width, chain->extent.height,
++                               0, 0, chain->extent.width, chain->extent.height,
++                               image->base.cpu_map, &info, DIB_RGB_COLORS, SRCCOPY);
++      ReleaseDC(chain->wnd, dc);
++      if (lines == 0 || lines == GDI_ERROR)
++         chain->status = VK_ERROR_MEMORY_MAP_FAILED;
+    }
+-   if (!StretchBlt(chain->chain_dc, 0, 0, chain->extent.width, chain->extent.height, image->sw.dc, 0, 0, chain->extent.width, chain->extent.height, SRCCOPY))
+-      chain->status = VK_ERROR_MEMORY_MAP_FAILED;
+ 
+    wsi_win32_set_image_idle(chain, image);
+ 
